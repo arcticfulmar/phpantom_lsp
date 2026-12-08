@@ -224,6 +224,11 @@ impl PhpType {
         let (left, left_nullable) = self.nullable_array_shape_parts()?;
         let (right, right_nullable) = other.nullable_array_shape_parts()?;
         let joined = PhpType::array_shape(Self::join_shape_entries(left, right)?);
+        let joined = if self.is_list_shape() && other.is_list_shape() {
+            PhpType::as_list_shape(joined)
+        } else {
+            joined
+        };
         if left_nullable || right_nullable {
             Some(PhpType::nullable(joined))
         } else {
@@ -277,7 +282,10 @@ impl PhpType {
     /// `b` follow in `b`'s order. Returns `None` when either side's keys
     /// are not decidable, and when both sides are a bare list of values:
     /// two literals written slot by slot describe unrelated arrays, and
-    /// pairing their slots up would invent a row neither one holds.
+    /// pairing their slots up would invent a row neither one holds. Two
+    /// that differ only in the array shape a single slot holds are the
+    /// exception, since joining that one slot invents nothing (see
+    /// [`differ_at_one_shape_entry_at_most`]).
     ///
     /// When only one side is a bare list, the other side's explicit key at
     /// each shared position is the anchor that makes pairing safe, *if* the
@@ -289,6 +297,7 @@ impl PhpType {
     /// `int|string` at a slot neither alternative holds both of.
     ///
     /// [`join_shapes`]: Self::join_shapes
+    /// [`differ_at_one_shape_entry_at_most`]: Self::differ_at_one_shape_entry_at_most
     fn join_shape_entries(a: &[ShapeEntry], b: &[ShapeEntry]) -> Option<Vec<ShapeEntry>> {
         fn is_value_list(entries: &[ShapeEntry]) -> bool {
             entries.iter().any(|entry| entry.key.is_none())
@@ -302,9 +311,10 @@ impl PhpType {
         let a_is_list = is_value_list(a);
         let b_is_list = is_value_list(b);
         if a_is_list && b_is_list {
-            return None;
-        }
-        if a_is_list || b_is_list {
+            if !Self::differ_at_one_shape_entry_at_most(a, b)? {
+                return None;
+            }
+        } else if a_is_list || b_is_list {
             let (list_side, keyed_side) = if a_is_list { (a, b) } else { (b, a) };
             let list_keys = runtime_shape_keys(list_side)?;
             let keyed_keys = runtime_shape_keys(keyed_side)?;
@@ -331,6 +341,57 @@ impl PhpType {
             }
         }
         Self::merge_shape_entries(a, b)
+    }
+
+    /// Whether two shapes hold the same entries at every runtime key but
+    /// one at most, and that one holds an array shape on each side that has
+    /// it. `None` when either side's keys are not decidable.
+    ///
+    /// Joining such a pair key by key invents no row: `array{X, A}|array{X,
+    /// B}` is `array{X, A|B}`, and `array{X}|array{X, A}` is `array{X, 1?:
+    /// A}`. A second differing key is what makes a join allow combinations
+    /// neither side holds, so an entry counts as differing whenever
+    /// anything about it does: its value, whether it may be absent, or
+    /// being there at all.
+    ///
+    /// The differing entry has to hold a shape because that is an array
+    /// being built up, which joins the way it would on its own. Without
+    /// this, a positional shape written through one slot in a run of
+    /// branches keeps one alternative per path, and the alternatives double
+    /// at every branch. Rows that differ in a plain value (`array{4}`
+    /// against `array{'hello'}`) are alternatives a reader told apart, and
+    /// stay that way.
+    fn differ_at_one_shape_entry_at_most(a: &[ShapeEntry], b: &[ShapeEntry]) -> Option<bool> {
+        fn holds_shape(entry: &ShapeEntry) -> bool {
+            matches!(entry.value_type.kind(), TypeKind::ArrayShape(_))
+        }
+        let keys_a = runtime_shape_keys(a)?;
+        let keys_b = runtime_shape_keys(b)?;
+        let mut differing = 0;
+        for (entry, key) in b.iter().zip(&keys_b) {
+            if !keys_a.contains(key) {
+                if !holds_shape(entry) {
+                    return Some(false);
+                }
+                differing += 1;
+            }
+        }
+        for (entry, key) in a.iter().zip(&keys_a) {
+            let other = keys_b
+                .iter()
+                .position(|other| other == key)
+                .map(|index| &b[index]);
+            if other.is_some_and(|other| {
+                entry.optional == other.optional && entry.value_type.equivalent(&other.value_type)
+            }) {
+                continue;
+            }
+            if !holds_shape(entry) || other.is_some_and(|other| !holds_shape(other)) {
+                return Some(false);
+            }
+            differing += 1;
+        }
+        Some(differing <= 1)
     }
 
     /// Pair the entries of two shapes by runtime key, unconditionally: a key

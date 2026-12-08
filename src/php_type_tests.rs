@@ -1249,6 +1249,53 @@ fn join_shapes_positional_entry_anchors_to_an_agreeing_explicit_key() {
 }
 
 #[test]
+fn join_shapes_positional_shapes_join_when_one_nested_shape_differs() {
+    // With every other slot the same, joining the one that differs invents
+    // no row, and the shapes in it join the way they would on their own. A
+    // slot written through in a run of branches stays one shape that way.
+    assert_eq!(
+        PhpType::parse("array{int, array{a: int}}")
+            .join_shapes(&PhpType::parse("array{int, array{a: int, b: string}}")),
+        Some(PhpType::parse("array{int, array{a: int, b?: string}}"))
+    );
+    // A slot only one side has is the one difference, and may be absent.
+    assert_eq!(
+        PhpType::parse("array{int}").join_shapes(&PhpType::parse("array{int, array{a: int}}")),
+        Some(PhpType::parse("array{int, 1?: array{a: int}}"))
+    );
+    assert_eq!(
+        PhpType::parse("array{int, 1?: array{a: int}}")
+            .join_shapes(&PhpType::parse("array{int, array{a: int, b: string}}")),
+        Some(PhpType::parse("array{int, 1?: array{a: int, b?: string}}"))
+    );
+
+    // Rows that differ in a plain value are alternatives a reader told
+    // apart, and stay apart.
+    assert_eq!(
+        PhpType::parse("array{int, 'a'}").join_shapes(&PhpType::parse("array{int, 'b'}")),
+        None
+    );
+    assert_eq!(
+        PhpType::parse("array{int}").join_shapes(&PhpType::parse("array{int, string}")),
+        None
+    );
+    // Two differing slots are two rows, and pairing them up would allow a
+    // combination neither side holds.
+    assert_eq!(
+        PhpType::parse("array{array{a: int}, array{b: int}}")
+            .join_shapes(&PhpType::parse("array{array{c: int}, array{d: int}}")),
+        None
+    );
+    // A slot that may be absent on one side only differs just as much as
+    // one holding another value.
+    assert_eq!(
+        PhpType::parse("array{array{a: int}, 1?: array{b: int}}")
+            .join_shapes(&PhpType::parse("array{array{c: int}, array{b: int}}")),
+        None
+    );
+}
+
+#[test]
 fn join_shapes_key_order_is_first_side_then_new_keys() {
     let a = PhpType::parse("array{b: int, a: int}");
     let b = PhpType::parse("array{c: int, a: int}");
