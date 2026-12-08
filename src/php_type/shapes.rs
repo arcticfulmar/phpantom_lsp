@@ -280,12 +280,12 @@ impl PhpType {
     /// positional entry an append added beside named keys lines up with
     /// the index it sits at. Keys from `a` keep their order; keys only in
     /// `b` follow in `b`'s order. Returns `None` when either side's keys
-    /// are not decidable, and when both sides are a bare list of values
-    /// that differ at more than one slot: two literals written slot by slot
-    /// describe unrelated arrays, and pairing their slots up would invent a
-    /// row neither one holds. Two that differ at a single slot are the
-    /// exception, since joining that one slot describes exactly the two
-    /// arrays and nothing else (see [`differ_at_one_key_at_most`]).
+    /// are not decidable, and when both sides are a bare list of values:
+    /// two literals written slot by slot describe unrelated arrays, and
+    /// pairing their slots up would invent a row neither one holds. Two
+    /// that differ only in the array shape a single slot holds are the
+    /// exception, since joining that one slot invents nothing (see
+    /// [`differ_at_one_shape_entry_at_most`]).
     ///
     /// When only one side is a bare list, the other side's explicit key at
     /// each shared position is the anchor that makes pairing safe, *if* the
@@ -297,7 +297,7 @@ impl PhpType {
     /// `int|string` at a slot neither alternative holds both of.
     ///
     /// [`join_shapes`]: Self::join_shapes
-    /// [`differ_at_one_key_at_most`]: Self::differ_at_one_key_at_most
+    /// [`differ_at_one_shape_entry_at_most`]: Self::differ_at_one_shape_entry_at_most
     fn join_shape_entries(a: &[ShapeEntry], b: &[ShapeEntry]) -> Option<Vec<ShapeEntry>> {
         fn is_value_list(entries: &[ShapeEntry]) -> bool {
             entries.iter().any(|entry| entry.key.is_none())
@@ -311,7 +311,7 @@ impl PhpType {
         let a_is_list = is_value_list(a);
         let b_is_list = is_value_list(b);
         if a_is_list && b_is_list {
-            if !Self::differ_at_one_key_at_most(a, b)? {
+            if !Self::differ_at_one_shape_entry_at_most(a, b)? {
                 return None;
             }
         } else if a_is_list || b_is_list {
@@ -344,36 +344,52 @@ impl PhpType {
     }
 
     /// Whether two shapes hold the same entries at every runtime key but
-    /// one at most. `None` when either side's keys are not decidable.
+    /// one at most, and that one holds an array shape on each side that has
+    /// it. `None` when either side's keys are not decidable.
     ///
-    /// Joining such a pair key by key is exact: `array{X, A}|array{X, B}`
-    /// is `array{X, A|B}`, and `array{X}|array{X, A}` is `array{X, 1?: A}`.
-    /// A second differing key is what makes a join invent combinations
+    /// Joining such a pair key by key invents no row: `array{X, A}|array{X,
+    /// B}` is `array{X, A|B}`, and `array{X}|array{X, A}` is `array{X, 1?:
+    /// A}`. A second differing key is what makes a join allow combinations
     /// neither side holds, so an entry counts as differing whenever
     /// anything about it does: its value, whether it may be absent, or
     /// being there at all.
     ///
-    /// Without this, a positional shape written through one slot in a run
-    /// of branches keeps one alternative per path, and the alternatives
-    /// double at every branch.
-    fn differ_at_one_key_at_most(a: &[ShapeEntry], b: &[ShapeEntry]) -> Option<bool> {
+    /// The differing entry has to hold a shape because that is an array
+    /// being built up, which joins the way it would on its own. Without
+    /// this, a positional shape written through one slot in a run of
+    /// branches keeps one alternative per path, and the alternatives double
+    /// at every branch. Rows that differ in a plain value (`array{4}`
+    /// against `array{'hello'}`) are alternatives a reader told apart, and
+    /// stay that way.
+    fn differ_at_one_shape_entry_at_most(a: &[ShapeEntry], b: &[ShapeEntry]) -> Option<bool> {
+        fn holds_shape(entry: &ShapeEntry) -> bool {
+            matches!(entry.value_type.kind(), TypeKind::ArrayShape(_))
+        }
         let keys_a = runtime_shape_keys(a)?;
         let keys_b = runtime_shape_keys(b)?;
-        let mut differing = keys_b.iter().filter(|key| !keys_a.contains(key)).count();
-        for (entry, key) in a.iter().zip(&keys_a) {
-            let same = keys_b
-                .iter()
-                .position(|other| other == key)
-                .is_some_and(|index| {
-                    entry.optional == b[index].optional
-                        && entry.value_type.equivalent(&b[index].value_type)
-                });
-            if !same {
-                differing += 1;
-                if differing > 1 {
+        let mut differing = 0;
+        for (entry, key) in b.iter().zip(&keys_b) {
+            if !keys_a.contains(key) {
+                if !holds_shape(entry) {
                     return Some(false);
                 }
+                differing += 1;
             }
+        }
+        for (entry, key) in a.iter().zip(&keys_a) {
+            let other = keys_b
+                .iter()
+                .position(|other| other == key)
+                .map(|index| &b[index]);
+            if other.is_some_and(|other| {
+                entry.optional == other.optional && entry.value_type.equivalent(&other.value_type)
+            }) {
+                continue;
+            }
+            if !holds_shape(entry) || other.is_some_and(|other| !holds_shape(other)) {
+                return Some(false);
+            }
+            differing += 1;
         }
         Some(differing <= 1)
     }
